@@ -42,7 +42,7 @@ export LANG=en_US.UTF-8
 # - 核心单元 ProtectSystem=strict + RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK：连不上 systemd/D-Bus，写不了系统目录。
 # - 公网出口模式也禁止本机的 NAT 公网地址（探测 + 手动补充）；Socks5 来源白名单排在嗅探和 DNS 劫持之前。
 # - 防火墙: 放行失败回滚、没有防火墙不提示、nftables 默认拒绝给出手动命令；证书导入原子化；订阅完整性检查覆盖全部类型。
-ATR_VERSION="v1.5.0"
+ATR_VERSION="v1.5.1"
 # v1.3.2：HY2 目标评估与默认反代；Reality 每节点目标/密钥复用、原生兼容验收、时间差；AnyTLS 填充。
 # v1.2.9：补齐 ACME / 卸载防火墙提示；状态显示 Reality 与订阅配置。
 # v1.2.8：按节点所属核心自检；Reality 支持共享/按协议独立配置。
@@ -2053,12 +2053,22 @@ ensureXrayGeo() {
     [[ -s "${XRAY_DIR}/geosite.dat" && -s "${XRAY_DIR}/geoip.dat" ]] && return 0
     updateXrayGeo
 }
+# 下载到同一目录，内容相同则不替换。计数器由 updateGeoAll 在当前调用栈内提供。
+_geoFile() {
+    local url=$1 dest=$2 tmp
+    tmp=$(mktemp "${dest}.new.XXXXXXXX") || return 1
+    if ! download "$url" "$tmp"; then rm -f "$tmp"; return 1; fi
+    if cmp -s "$tmp" "$dest"; then rm -f "$tmp"; return 0; fi
+    if [[ -d "$dest" ]] || ! mv -f "$tmp" "$dest"; then rm -f "$tmp"; return 1; fi
+    GEO_REPLACED=$((${GEO_REPLACED:-0}+1))
+    return 0
+}
 updateXrayGeo() {
     mkdir -p "${XRAY_DIR}"
     local ok=0 f
     echoContent green " ---> 更新 Xray geosite/geoip（来源 ${XRAY_GEO_REPO}）"
     for f in geosite.dat geoip.dat; do
-        if download "https://github.com/${XRAY_GEO_REPO}/releases/latest/download/${f}" "${XRAY_DIR}/${f}"; then
+        if _geoFile "https://github.com/${XRAY_GEO_REPO}/releases/latest/download/${f}" "${XRAY_DIR}/${f}"; then
             ok=$((ok + 1))
         else
             echoContent yellow " ---> ${f} 下载失败（保留旧文件）"
@@ -2089,7 +2099,7 @@ updateSingBoxRuleSets() {
         name=${n#*-}
         base=${SB_GEOSITE_URL}
         [[ "${kind}" == "geoip" ]] && base=${SB_GEOIP_URL}
-        if ! download "${base}/${kind}-${name}.srs" "${f}"; then
+        if ! _geoFile "${base}/${kind}-${name}.srs" "${f}"; then
             echoContent yellow " ---> 规则集 ${n} 更新失败（保留旧文件）"
             rc=1
         fi
@@ -2123,12 +2133,7 @@ installAcme() {
         return 1
     fi
     # acme.sh 安装器会写入自己的 cron；若 cron 不可用则补一条
-    if command -v crontab >/dev/null 2>&1 && ! crontab -l 2>/dev/null | grep -q "acme.sh"; then
-        (
-            crontab -l 2>/dev/null
-            echo "0 3 * * * \"${ACME_HOME}\"/acme.sh --cron --home \"${ACME_HOME}\" >/dev/null 2>&1"
-        ) | crontab -
-    fi
+    if command -v crontab >/dev/null 2>&1; then _editCron acme || return 1; fi
     return 0
 }
 
@@ -3987,7 +3992,7 @@ recoverIfNeeded() {
         if ((rc == 0)) && [[ -d "${bdir}" ]] && restoreFromBackup "${bdir}" && fwRollbackJournal "${bdir}/firewall.undo"; then
             SB_CHANGED=1
             X_CHANGED=1
-            if ! applyServices "${ATR_STATE}" force || ! verifyRuntime "${ATR_STATE}"; then
+            if ! applyServices "${ATR_STATE}" recover || ! verifyRuntime "${ATR_STATE}"; then
                 echoContent red " ---> 文件已恢复，但服务没有恢复正常；事务标记和备份仍保留"
                 rc=1
             elif ! _removeLive "${TXN_MARK}"; then
@@ -4069,7 +4074,9 @@ prepareAssets() {
                         + (if .routing.blacklist.cn == true then ["geosite:cn","geoip:cn"] else [] end)
                         | map(select(startswith("geosite:") or startswith("geoip:"))) | unique[]' "${st}")
     fi
-    if stateNeedsCore "${st}" xray; then ensureXrayGeo >/dev/null 2>&1; fi
+    if stateNeedsCore "${st}" xray && ! ensureXrayGeo; then
+        echoContent yellow " ---> Xray Geo 数据不完整，继续用核心校验当前配置所需数据"
+    fi
     if stateNeedsNginx "${st}"; then
         ensureNginx || return 1
         if ! ensureNginxAccount; then
@@ -4168,7 +4175,7 @@ migrateNginxModel() {
 # 停止并确认停止；未安装的单元不必 disable。
 _stopManagedService() {
     local unit=$1
-    if serviceActive "${unit}"; then
+    if serviceActive "${unit}" || [[ -f "${ATR_SYSTEMD_DIR}/${unit}.service" ]]; then
         serviceStop "${unit}" || {
             echoContent red " ---> 停止服务失败: ${unit}"
             return 1
@@ -4185,30 +4192,80 @@ _stopManagedService() {
 }
 
 # 按 state 启停各服务；某核心无协议则停止并禁用
-stopRetiredCoreIfConflicting() { # <new state> <previous state or empty> <core> <unit>
-    local st=$1 previous=$2 core=$3 unit=$4 oldConfig oldPorts newPorts net port
-    stateNeedsCore "${st}" "${core}" && return 0
-    # 恢复/手动重载未传旧状态时，先释放待退役核心，保证旧版调用及同端口切换可用。
-    if [[ -z "${previous}" || ! -f "${previous}" ]]; then
-        _stopManagedService "${unit}"
-        return $?
+# 逐个监听判断归属。托管入站使用通配地址或保留的回环端口，
+# 同一传输协议和端口保守地视作冲突，TCP 和 UDP 可以共用端口号。
+_listenerMap() {
+    local st=$1 sb="" xr="" all key
+    if stateNeedsCore "$st" sing-box; then
+        sb=$(set -o pipefail; renderSingBox "$st" | jq -r '.inbounds[] |
+            "\(if .type=="hysteria2" or .type=="tuic" then "udp" else "tcp" end) \(.listen_port)"') || return 1
     fi
-    if [[ "${core}" == sing-box ]]; then
-        oldConfig=$(renderSingBox "${previous}") || return 1
-        oldPorts=$(jq -r '.inbounds[] | "\(if .type=="hysteria2" or .type=="tuic" then "udp" else "tcp" end) \(.listen_port)"' <<<"${oldConfig}") || return 1
-    else
-        oldConfig=$(renderXray "${previous}") || return 1
-        oldPorts=$(jq -r '.inbounds[] | "tcp \(.port)"' <<<"${oldConfig}") || return 1
+    if stateNeedsCore "$st" xray; then
+        xr=$(set -o pipefail; renderXray "$st" | jq -r '.inbounds[] | "tcp \(.port)"') || return 1
     fi
-    newPorts=$(expectedListeners "${st}") || return 1
-    while read -r net port; do
-        [[ -n "${port}" ]] || continue
-        if grep -Fxq "${net} ${port}" <<<"${oldPorts}"; then
-            echoContent yellow " ---> ${core} 与新配置复用监听端口，先释放旧监听；失败由配置事务恢复"
-            _stopManagedService "${unit}"
-            return $?
+    all=$(expectedListeners "$st") || return 1
+    while read -r key; do
+        [[ -n "$key" ]] || continue
+        if grep -Fxq "$key" <<<"$sb"; then echo "sb $key"
+        elif grep -Fxq "$key" <<<"$xr"; then echo "xr $key"
+        else echo "ng $key"; fi
+    done <<<"$all"
+}
+
+_releaseTransferredListeners() {
+    local previous=$1 current=$2 from key unit old
+    local -A owners=() released=()
+    old=$(_listenerMap "$previous") || return 1
+    while read -r from key; do
+        [[ -z "$key" ]] || owners["$key"]=$from
+    done <<<"$current"
+    while read -r from key; do
+        [[ -n "$key" && -n "${owners[$key]:-}" && "${owners[$key]:-}" != "$from" ]] || continue
+        case "$from" in
+        sb) unit=$SB_UNIT; SB_CHANGED=1 ;;
+        xr) unit=$XRAY_UNIT; X_CHANGED=1 ;;
+        ng) unit=$NGX_UNIT ;;
+        *) return 1 ;;
+        esac
+        [[ -z "${released[$unit]:-}" ]] || continue
+        echoContent yellow " ---> 交接 $key，先让 $unit 释放监听"
+        # 暂停而不禁用仍有其他入站的核心。也停止处于自动重试状态的单元。
+        _pauseManaged "$unit" || return 1
+        released[$unit]=1
+    done <<<"$old"
+    return 0
+}
+
+_pauseManaged() {
+    local unit=$1
+    if [[ -f "${ATR_SYSTEMD_DIR}/${unit}.service" ]] || serviceActive "$unit"; then
+        serviceStop "$unit" || { echoContent red " ---> 无法释放 $unit 的监听"; return 1; }
+        if serviceActive "$unit"; then return 1; fi
+    fi
+    return 0
+}
+
+# systemd active 可能早于 bind。先确认新核心主进程实际拥有每个目标监听。
+_waitCoreListeners() {
+    local unit=$1 core=$2 listeners=$3 id net port pid opts i
+    while read -r id net port; do
+        [[ "$id" == "$core" ]] || continue
+        if ! command -v ss >/dev/null 2>&1; then
+            waitListening "$port" "$net" 10 || return 1
+            continue
         fi
-    done <<<"${newPorts}"
+        opts=-Hltnp
+        [[ "$net" == udp ]] && opts=-Hlunp
+        for ((i=0; i<20; i++)); do
+            pid=$(systemctl show --property=MainPID --value "$unit" 2>/dev/null)
+            if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && ss "$opts" "sport = :$port" 2>/dev/null | grep -F "pid=$pid," >/dev/null; then break; fi
+            sleep 0.5
+        done
+        if ((i==20)); then
+            echoContent red " ---> $unit 未持有 $net/$port 监听"
+            return 1
+        fi
+    done <<<"$listeners"
     return 0
 }
 
@@ -4218,9 +4275,17 @@ applyServices() { # applyServices <state.json> [force] [previous state]
     stateNeedsNginx "${st}" && needNgx=1
     stateNeedsCore "${st}" sing-box && needSB=1
     stateNeedsCore "${st}" xray && needX=1
-    # 不冲突时，待退役核心保留到新核心启动成功；复用端口时在事务内先释放。
-    stopRetiredCoreIfConflicting "${st}" "${previous}" sing-box "${SB_UNIT}" || return 1
-    stopRetiredCoreIfConflicting "${st}" "${previous}" xray "${XRAY_UNIT}" || return 1
+    local listeners
+    listeners=$(_listenerMap "$st") || return 1
+    if [[ -n "$previous" && -f "$previous" ]]; then
+        _releaseTransferredListeners "$previous" "$listeners" || return 1
+    elif [[ "$force" == recover ]]; then
+        # 中断恢复时磁盘文件可能只写入了一部分，不能再从文件推测活跃端口。
+        _pauseManaged "$SB_UNIT" && _pauseManaged "$XRAY_UNIT" && _pauseManaged "$NGX_UNIT" || return 1
+    else
+        ((needSB)) || _pauseManaged "$SB_UNIT" || return 1
+        ((needX)) || _pauseManaged "$XRAY_UNIT" || return 1
+    fi
     if ((needNgx)); then
         activateNginx "${st}" || return 1
     else
@@ -4239,6 +4304,7 @@ applyServices() { # applyServices <state.json> [force] [previous state]
             }
         fi
         waitServiceActive "${SB_UNIT}" 10 || return 1
+        _waitCoreListeners "$SB_UNIT" sb "$listeners" || return 1
     fi
     if ((needX)); then
         UNIT_REWRITTEN=0
@@ -4252,6 +4318,7 @@ applyServices() { # applyServices <state.json> [force] [previous state]
             }
         fi
         waitServiceActive "${XRAY_UNIT}" 10 || return 1
+        _waitCoreListeners "$XRAY_UNIT" xr "$listeners" || return 1
     fi
     ((needSB)) || { _stopManagedService "${SB_UNIT}" || return 1; }
     ((needX)) || { _stopManagedService "${XRAY_UNIT}" || return 1; }
@@ -4624,6 +4691,7 @@ applyStaged() {
     if ((validation_rc)) && [[ -z "${errs}" ]]; then errs="状态校验器失败，已停止配置提交"; fi
     if [[ -n "${errs}" ]]; then
         echoContent red " ---> 配置不合法，未做任何改动:"
+        if [[ "$errs" == *不同用户不能共用* ]]; then echoContent yellow "可用 atr repair-users 预览批量修复方案"; fi
         printf '%s\n' "${errs}" | sed 's/^/      - /'
         rm -rf "${stage}"
         lockRelease
@@ -4680,7 +4748,7 @@ applyStaged() {
     # 6) 判断各核心配置是否有变化（无变化则不重启）
     SB_CHANGED=1
     X_CHANGED=1
-    if [[ -n "${oldst}" && "$(jq -r '.tls.cert_sha256 // ""' "${oldst}")" == "$(jq -r '.tls.cert_sha256 // ""' "${st}")" ]]; then
+    if [[ "${ATR_FORCE_RESTART:-0}" != 1 && -n "${oldst}" && "$(jq -r '.tls.cert_sha256 // ""' "${oldst}")" == "$(jq -r '.tls.cert_sha256 // ""' "${st}")" ]]; then
         cmp -s "${stage}/sing-box/config.json" "${SB_CONF}" 2>/dev/null && SB_CHANGED=0
         cmp -s "${stage}/xray/config.json" "${XRAY_CONF}" 2>/dev/null && X_CHANGED=0
     fi
@@ -4779,7 +4847,8 @@ egressAddrsStale() {
 
 reloadAll() {
     stateExists || return 1
-    local rc=0 pubips="" pubok=0 need=0 at now
+    local rc=0 pubips="" pubok=0 need=0 at now ATR_FORCE_RESTART=0
+    if [[ "${1:-}" == reapply ]]; then need=1; fi
     # 本机公网地址要联网探测（最多几十秒）: 在拿锁之前做，锁内只比较、写入
     if [[ "$(S '.egress.mode // ""')" == "public" && "$(S '.egress.public_detect != false')" == "true" ]]; then
         if pubips=$(egressDetectPublicIPs); then pubok=1; else egressDetectFailedHint; fi
@@ -4803,18 +4872,18 @@ reloadAll() {
         fi
     fi
     if ((need)); then
-        stagedBegin
-        if ((pubok)); then
+        ATR_FORCE_RESTART=1
+        stagedBegin || rc=1
+        if ((pubok && rc==0)); then
             stagedEdit --argjson ips "${pubips}" --argjson t "$(date +%s)" '.egress.public_ips=$ips | .egress.public_ips_at=$t' || rc=1
         fi
         if ((rc == 0)); then
-            applyStaged "刷新本机地址（出口访问模式）" || rc=1
+            applyStaged "重新生成配置并重启服务" || rc=1
         fi
         ((rc == 0)) || stagedDiscard
     fi
-    if ((rc == 0)); then
-        applyServices "${ATR_STATE}" force || rc=1
-        verifyRuntime "${ATR_STATE}" || rc=1
+    if ((rc == 0 && !need)); then
+        applyServices "${ATR_STATE}" force && verifyRuntime "${ATR_STATE}" || rc=1
     fi
     # 订阅文件必须与 state 保持一致（令牌或权限模型迁移之后要重新发布，旧文件随之撤销）
     if ((rc == 0)) && [[ "$(S '.nginx.subscribe.enabled')" == "true" ]]; then
@@ -8777,45 +8846,98 @@ otherSubscriptionMenu() {
 }
 
 # ----------------------------- 16. core 管理 ----------------------------------
-installCronUpdateGeo() {
-    command -v crontab >/dev/null 2>&1 || {
-        echoContent red " ---> 未安装 cron"
-        return 1
-    }
-    if crontab -l 2>/dev/null | grep -q "${ATR_SCRIPT_PATH} update-geo"; then
-        echoContent yellow " ---> 已添加自动更新定时任务，请不要重复添加"
-        return 0
+# 根用户的任务表还可能包含其他项目。只接受成功读取或已知的空表提示。
+_editCronLocked() (
+    local operation=$1 tmp rc=0 line
+    tmp=$(mktemp -d "${ATR_TMP:-/tmp}/cron.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    LC_ALL=C crontab -l >"$tmp/before" 2>"$tmp/error" || rc=$?
+    if ((rc)); then
+        if [[ $rc != 1 || -s "$tmp/before" || "$(cat "$tmp/error")" != "no crontab for $(id -un)" ]]; then
+            echoContent red " ---> 无法读取当前定时任务，已取消写入"
+            return 1
+        fi
     fi
-    if ! (
-        crontab -l 2>/dev/null
-        echo "35 1 * * * /bin/bash ${ATR_SCRIPT_PATH} update-geo >> ${ATR_HOME}/cron_geo.log 2>&1"
-    ) | crontab -; then
-        echoContent red " ---> 无法写入 Geo 自动更新定时任务"
+    cp "$tmp/before" "$tmp/after" || return 1
+    case "$operation" in
+    geo)
+        if awk -v script="$ATR_SCRIPT_PATH" '$1 !~ /^#/ && $6=="/bin/bash" && $7==script && $8=="update-geo"{seen=1} END{exit !seen}' "$tmp/before"; then
+            echoContent yellow " ---> 已添加自动更新定时任务"
+            return 0
+        fi
+        line="35 1 * * * /bin/bash ${ATR_SCRIPT_PATH} update-geo >> ${ATR_HOME}/cron_geo.log 2>&1"
+        ;;
+    acme)
+        if grep -Fq 'acme.sh' "$tmp/before"; then return 0; fi
+        line="0 3 * * * \"${ACME_HOME}\"/acme.sh --cron --home \"${ACME_HOME}\" >/dev/null 2>&1"
+        ;;
+    remove)
+        awk -v script="$ATR_SCRIPT_PATH" '!( $6=="/bin/bash" && $7==script && $8=="update-geo" )' "$tmp/before" >"$tmp/after" || return 1
+        if cmp -s "$tmp/before" "$tmp/after"; then return 0; fi
+        ;;
+    *) return 1 ;;
+    esac
+    if [[ "$operation" != remove ]]; then
+        printf '%s\n' "$line" >>"$tmp/after" || return 1
+    fi
+    if ! crontab - <"$tmp/after"; then
+        echoContent red " ---> 无法写入定时任务"
         return 1
     fi
-    echoContent green " ---> 已添加每天凌晨更新 geo 文件的定时任务"
+    [[ "$operation" != geo ]] || echoContent green " ---> 已添加每天凌晨更新 Geo 文件的定时任务"
+    return 0
+)
+
+_editCron() {
+    local rc=0
+    lockAcquire || return 1
+    _editCronLocked "$1" || rc=1
+    lockRelease
+    return "$rc"
 }
 
-# 更新 geo 数据并重载（cron: atr update-geo）
+installCronUpdateGeo() {
+    command -v crontab >/dev/null 2>&1 || { echoContent red " ---> 未安装 cron"; return 1; }
+    _editCron geo
+}
+
+# 菜单只更新选中核心，定时任务更新两者。每次下载成功后比较字节。
 updateGeoAll() {
-    local attempted=0 rc=0
+    local target=${1:-all} rc=0 GEO_REPLACED=0 attempted=0 pending="$ATR_HOME/.geo-reload-pending"
+    case "$target" in all|sing-box|xray) ;; *) return 1 ;; esac
     lockAcquire || return 1
     if ! _requireCleanTransaction; then lockRelease; return 1; fi
-    if coreInstalled xray; then
+    if [[ "$target" != sing-box ]] && coreInstalled xray; then
         attempted=1
         updateXrayGeo || rc=1
     fi
-    if coreInstalled sing-box; then
+    if [[ "$target" != xray ]] && coreInstalled sing-box; then
         attempted=1
         updateSingBoxRuleSets || rc=1
     fi
-    # 每个数据文件独立替换；部分下载失败后仍重载成功下载的文件，并报告失败。
-    if ((attempted)) && ! reloadAll; then
-        echoContent red " ---> Geo 文件更新后重载失败，请检查上面的服务日志"
+    local reloaded=0
+    if ((GEO_REPLACED)) || [[ -f "$pending" ]]; then
+        # 重载失败时下一次重试，即使文件内容没有再次变化。
+        printf 'pending\n' | atomicWrite "$pending" 600 || rc=1
+        if reloadAll; then
+            reloaded=1
+            rm -f "$pending" || rc=1
+        else
+            echoContent red " ---> Geo 文件更新后重载失败，请检查上面的服务日志"
+            rc=1
+        fi
+    elif ((!attempted)) && [[ "$target" != all ]]; then
         rc=1
     fi
     lockRelease
-    return "${rc}"
+    if ((rc)); then
+        echoContent red " ---> Geo 更新未全部完成，已替换 $GEO_REPLACED 个文件"
+    elif ((reloaded)); then
+        echoContent green " ---> 已更新 $GEO_REPLACED 个 Geo 文件并重载"
+    else
+        echoContent green " ---> 没有 Geo 文件变化，无需重载"
+    fi
+    return "$rc"
 }
 
 toggleDebugLog() {
@@ -8909,9 +9031,7 @@ coreManageMenu() {
         }
         ;;
     6)
-        if [[ "${core}" == "xray" ]]; then updateXrayGeo; else updateSingBoxRuleSets; fi
-        reloadAll >/dev/null 2>&1
-        echoContent green " ---> 更新完毕"
+        updateGeoAll "$core"
         ;;
     7) installCronUpdateGeo ;;
     8) toggleDebugLog ;;
@@ -9927,10 +10047,18 @@ updateScript() {
     echoContent yellow " ---> 当前版本 ${ATR_VERSION}，远程版本 ${newver:-未知}"
     echoContent yellow " ---> 新脚本 SHA256: $(sha256sum "${f}" | awk '{print $1}')"
     confirm "确认更新？" n || return 0
-    printf '%s' "${url}" >"${ATR_HOME}/script_url"
-    [[ -f "${ATR_SCRIPT_PATH}" ]] && cp -f "${ATR_SCRIPT_PATH}" "${ATR_SCRIPT_PATH}.prev"
-    install -m 700 "${f}" "${ATR_SCRIPT_PATH}.new" && mv -f "${ATR_SCRIPT_PATH}.new" "${ATR_SCRIPT_PATH}"
-    echoContent green " ---> 更新完毕，请重新执行 [${ATR_CMD}] 打开脚本（旧版本已备份为 ${ATR_SCRIPT_PATH}.prev）"
+    if [[ -f "$ATR_SCRIPT_PATH" ]]; then
+        if ! cp -f "$ATR_SCRIPT_PATH" "$ATR_SCRIPT_PATH.prev" || ! cmp -s "$ATR_SCRIPT_PATH" "$ATR_SCRIPT_PATH.prev"; then
+            echoContent red ' ---> 旧脚本备份失败，取消更新'
+            return 1
+        fi
+    fi
+    if ! install -m 700 "$f" "$ATR_SCRIPT_PATH.new" || ! mv -f "$ATR_SCRIPT_PATH.new" "$ATR_SCRIPT_PATH"; then
+        echoContent red ' ---> 脚本替换失败'
+        return 1
+    fi
+    printf '%s' "$url" | atomicWrite "$ATR_HOME/script_url" 600 || echoContent yellow " ---> 未能保存脚本地址"
+    echoContent green " ---> 更新完毕，执行 [${ATR_CMD} restart] 重新生成并应用配置（旧版本已备份为 ${ATR_SCRIPT_PATH}.prev）"
     exit 0
 }
 
@@ -9978,7 +10106,7 @@ uninstallAll() {
     systemctl daemon-reload >/dev/null 2>&1
     echoContent green " ---> 已停止并删除 systemd 服务"
     if command -v crontab >/dev/null 2>&1; then
-        crontab -l 2>/dev/null | grep -v "${ATR_SCRIPT_PATH}" | crontab - 2>/dev/null
+        _editCron remove || fwCleanupRC=1
     fi
     if [[ "${delAcme}" == "y" ]]; then
         [[ -x "${ACME_SH}" ]] && "${ACME_SH}" --uninstall >/dev/null 2>&1
@@ -10029,7 +10157,8 @@ ${ATR_PROJECT_NAME} ${ATR_VERSION} —— sing-box / Xray 管理脚本 (AnyTLS+R
         (密码参数写成 - 表示从标准输入读取，避免密码出现在 ps / shell 历史里；passwd 同理)
   deluser <用户>                   删除用户(至少保留一个)
   recover [--abandon]              上次操作没有恢复完成时: 重试恢复；--abandon 放弃恢复(备份目录保留)
-  restart                          重启全部服务
+  restart                          重新生成配置、校验并重启服务
+  repair-users [--apply]           预览或批量修复重复 UUID 和密码
   log [sing-box|xray|nginx|acme]   查看日志(Ctrl+C 返回)
   renew-tls | update-geo | reload-core | apply-hop   (定时任务/钩子使用)
   uninstall                        卸载
@@ -10136,6 +10265,48 @@ cliDelUser() {
         stagedDiscard
         return 1
     fi
+}
+
+# 始终保留状态顺序中首次出现的值。先列出用户名，显式 --apply 才批量提交。
+repairUsers() {
+    local mode=${1:-} plan name field value
+    if (( $# > 1 )) || [[ -n "$mode" && "$mode" != --apply ]]; then
+        echoContent red '用法: atr repair-users [--apply]'
+        return 1
+    fi
+    stateExists || return 1
+    stagedBegin || return 1
+    plan=$(jq -r '
+      if (.users|map(.name)|unique|length) != (.users|length) then error("用户名重复，请人工核对") else . end |
+      reduce .users[] as $u ({p:{},u:{},changes:[]};
+        ($u.uuid | ascii_downcase) as $id |
+        (if .u[$id] then .changes += [[$u.name,"uuid"]] else .u[$id]=true end) |
+        (if .p[$u.password] then .changes += [[$u.name,"password"]] else .p[$u.password]=true end))
+      | .changes[] | @tsv' <<<"$NEW_STATE") || { stagedDiscard; return 1; }
+    if [[ -z "$plan" ]]; then
+        echoContent green '未发现重复密码或 UUID'
+        stagedDiscard
+        return 0
+    fi
+    echoContent yellow '将为以下账号重新生成标出的重复字段，保留每组首个账号和现有订阅链接。'
+    printf '%s\n' "$plan"
+    if [[ "$mode" != --apply ]]; then
+        echoContent yellow '仅预览。确认后执行 atr repair-users --apply，受影响的客户端需要更新。'
+        stagedDiscard
+        return 0
+    fi
+    while IFS=$'\t' read -r name field; do
+        isSafeName "$name" || { stagedDiscard; return 1; }
+        case "$field" in
+        uuid) value=$(newUUID) && isUUID "$value" || { stagedDiscard; return 1; } ;;
+        password) value=$(newPassword) && isValidSecret "$value" || { stagedDiscard; return 1; } ;;
+        *) stagedDiscard; return 1 ;;
+        esac
+        stagedEdit --arg n "$name" --arg f "$field" --arg v "$value" '(.users[] | select(.name==$n))[$f]=$v' || { stagedDiscard; return 1; }
+    done <<<"$plan"
+    if ! applyStaged '批量修复重复凭据'; then stagedDiscard; return 1; fi
+    regenClients || return 1
+    echoContent green '重复凭据已更新，请刷新订阅或重新导入受影响的节点。'
 }
 
 cliPasswd() { # cliPasswd <用户> [新密码] [--keep-sub]
@@ -11318,7 +11489,7 @@ main() {
     esac
     # 先校验命令是否合法: 输错命令不应该产生任何副作用（装 atr、建目录、装依赖）
     case "${cmd}" in
-    menu | install-anytls-reality | reload-core | restart | renew-tls | update-geo | apply-hop | status | show | sub | qr | selfcheck | sni | reality-mode | passwd | adduser | deluser | log | uninstall | recover) ;;
+    menu | install-anytls-reality | reload-core | restart | renew-tls | update-geo | apply-hop | status | show | sub | qr | selfcheck | sni | reality-mode | passwd | repair-users | adduser | deluser | log | uninstall | recover) ;;
     *)
         usage
         exit 1
@@ -11370,7 +11541,8 @@ main() {
         menuLoop
         ;;
     install-anytls-reality) cliInstallAnyTLSReality "$@" ;;
-    reload-core | restart) reloadAll ;;
+    reload-core) reloadAll ;;
+    restart) reloadAll reapply ;;
     renew-tls) renewTLSNow ;;
     update-geo) updateGeoAll ;;
     apply-hop) reconcileHopRules "${ATR_STATE}" ;;
@@ -11385,6 +11557,7 @@ main() {
     sni) cliSetSNI "$@" ;;
     reality-mode) cliRealityMode "$@" ;;
     passwd) cliPasswd "$@" ;;
+    repair-users) repairUsers "$@" ;;
     adduser) cliAddUser "${1:-}" "${2:-}" "${3:-}" ;;
     deluser) cliDelUser "${1:-}" ;;
     log) viewLog "${1:-sing-box}" ;;
